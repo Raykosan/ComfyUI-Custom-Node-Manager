@@ -949,7 +949,12 @@ async function loadNodes(refreshBtn, { preferCache = false } = {}) {
             _listSource = `scanned · ${data.updated || ""}`;
         } catch (e) {
             if (_serverRestarting || _isNetworkError(e)) {
-                list.innerHTML = `<div class="cnm-empty cnm-empty-info">${escapeHtml(_t("restarting_msg"))}</div>`;
+                list.innerHTML = `
+                    <div class="cnm-empty cnm-empty-info">${escapeHtml(_t("restarting_msg"))}</div>
+                    <div class="cnm-restart-progress-bar">
+                        <div class="cnm-restart-progress-fill"></div>
+                    </div>
+                `;
             } else {
                 list.innerHTML = `<div class="cnm-empty cnm-error">Error: ${escapeHtml(e.message)}</div>`;
             }
@@ -1619,7 +1624,6 @@ async function askAndSwitchVersion(node) {
     if (!choice) return;
 
     if (choice.kind === "pull") {
-        // Проверяем, есть ли смысл вообще идти в preview
         const upd = _updates[node.folder];
         if (upd && upd.has_update === false) {
             cnmToast(_t("preview_already_up_to_date"), "info");
@@ -1662,10 +1666,8 @@ async function _askUpdatePreview(node) {
         console.warn("🦊 preview failed, proceeding without it:", e);
     }
 
-    // Preview недоступен — не блокируем update
     if (!preview) return true;
 
-    // Нет коммитов — тоже не блокируем
     if (!preview.commits || preview.commits.length === 0) {
         return true;
     }
@@ -2388,6 +2390,12 @@ async function runTask({ url, body, title, onSuccess }) {
 function showTaskPanel(title, taskId, opts = {}) {
     const { onSuccess } = opts;
 
+    if (!taskId) {
+        console.error("🦊 Task ID is undefined, cannot poll task.");
+        cnmAlert({ title: "Error", message: "Task ID is missing from server response.", danger: true });
+        return;
+    }
+
     let panel = document.getElementById("cnm-task-panel");
     if (!panel) {
         panel = document.createElement("div");
@@ -2400,6 +2408,9 @@ function showTaskPanel(title, taskId, opts = {}) {
     panel.innerHTML = `
         <div class="cnm-task-title">${escapeHtml(title)}</div>
         <div class="cnm-task-progress" id="cnm-task-progress">queued…</div>
+        <div class="cnm-task-progress-bar" id="cnm-task-progress-bar" style="display:none;">
+            <div class="cnm-task-progress-fill" id="cnm-task-progress-fill"></div>
+        </div>
         <div class="cnm-task-log" id="cnm-task-log"></div>
         <div class="cnm-task-actions">
             <button class="cnm-btn cnm-btn-small" id="cnm-task-close">Hide</button>
@@ -2421,49 +2432,26 @@ function showTaskPanel(title, taskId, opts = {}) {
     async function poll() {
         if (!polling) return;
         try {
-            const res = await fetch(`/custom_node_manager/task/${taskId}`, { cache: "no-store" });
+            const res = await _authedFetch(`/custom_node_manager/task/${taskId}`, { cache: "no-store" });
+            
+            if (!res.ok) {
+                if (res.status === 404) {
+                    handleDone();
+                    return;
+                }
+                throw new Error(`HTTP ${res.status}`);
+            }
+
             const t = await res.json();
-
             if (t.progress) progressEl.textContent = t.progress;
-
+            
             if (t.log && t.log.length) {
-                logEl.innerHTML = t.log
-                    .slice(-8)
-                    .map((l) => `<div>${escapeHtml(l)}</div>`)
-                    .join("");
+                logEl.innerHTML = t.log.slice(-8).map((l) => `<div>${escapeHtml(l)}</div>`).join("");
                 logEl.scrollTop = logEl.scrollHeight;
             }
 
-            if (t.status === "done") {
-                polling = false;
-                progressEl.textContent = "✅ Готово";
-                progressEl.classList.add("cnm-task-ok");
-                progressEl.classList.remove("cnm-task-err");
-
-                try { await loadUpdates(); } catch (e) {
-                    console.warn("🦊 loadUpdates after task failed:", e);
-                }
-
-                if (typeof onSuccess === "function") {
-                    try { onSuccess(t); } catch (e) {
-                        console.error("🦊 onSuccess callback error:", e);
-                    }
-                }
-
-                const restartBtn = document.getElementById("cnm-task-restart");
-                restartBtn.style.display = "inline-block";
-                restartBtn.onclick = async () => {
-                    restartBtn.disabled = true;
-                    restartBtn.textContent = "Restarting…";
-                    _serverRestarting = true;
-                    try {
-                        await _authedFetch("/custom_node_manager/restart", { method: "POST" });
-                    } catch (e) { }
-                    setTimeout(() => pollPing(restartBtn), 5000);
-                };
-
-                const refreshBtn = document.querySelector(".cnm-toolbar .cnm-btn:not(.cnm-btn-primary)");
-                if (refreshBtn) loadNodes(refreshBtn, { preferCache: false });
+            if (t.status === "done" || t.status === "completed" || t.status === "success") {
+                handleDone(t);
                 return;
             }
 
@@ -2474,8 +2462,55 @@ function showTaskPanel(title, taskId, opts = {}) {
                 progressEl.classList.remove("cnm-task-ok");
                 return;
             }
-        } catch (e) { }
+        } catch (e) {
+            console.warn("🦊 Task polling error:", e);
+        }
         setTimeout(poll, 1500);
+    }
+
+    async function handleDone(t = {}) {
+        polling = false;
+        progressEl.textContent = "✅ Готово";
+        progressEl.classList.add("cnm-task-ok");
+        progressEl.classList.remove("cnm-task-err");
+
+        try { await loadUpdates(); } catch (e) {
+            console.warn("🦊 loadUpdates after task failed:", e);
+        }
+
+        if (typeof onSuccess === "function") {
+            try { onSuccess(t); } catch (e) {
+                console.error("🦊 onSuccess callback error:", e);
+            }
+        }
+
+        const restartBtn = document.getElementById("cnm-task-restart");
+        restartBtn.style.display = "inline-block";
+        restartBtn.onclick = async () => {
+            restartBtn.disabled = true;
+            restartBtn.textContent = "Restarting…";
+            _serverRestarting = true;
+
+            progressEl.textContent = _t("restarting_msg");
+            progressEl.classList.remove("cnm-task-ok", "cnm-task-err");
+
+            const pbar = document.getElementById("cnm-task-progress-bar");
+            const pfill = document.getElementById("cnm-task-progress-fill");
+            if (pbar) pbar.style.display = "block";
+            if (pfill) pfill.style.width = "5%";
+
+            try {
+                await _authedFetch("/custom_node_manager/restart", { method: "POST" });
+            } catch (e) { 
+                console.warn("🦊 Restart request sent (server might be down):", e);
+            }
+            if (pfill) pfill.style.width = "10%";
+
+            setTimeout(() => pollPing(restartBtn), 5000);
+        };
+
+        const refreshBtn = document.querySelector(".cnm-toolbar .cnm-btn:not(.cnm-btn-primary)");
+        if (refreshBtn) loadNodes(refreshBtn, { preferCache: false });
     }
 
     poll();
@@ -2484,21 +2519,40 @@ function showTaskPanel(title, taskId, opts = {}) {
 function pollPing(restartBtn) {
     let attempts = 0;
     const maxAttempts = 30;
+    const pfill = document.getElementById("cnm-task-progress-fill");
+
     const interval = setInterval(async () => {
         attempts++;
+
+        if (pfill) {
+            const pct = 10 + Math.min(85, Math.sqrt(attempts / maxAttempts) * 100);
+            pfill.style.width = pct.toFixed(1) + "%";
+        }
+
         try {
             const res = await fetch("/custom_node_manager/ping", { cache: "no-store" });
             if (res.ok) {
                 clearInterval(interval);
-                window.location.reload();
+                if (pfill) pfill.style.width = "100%";
+                setTimeout(() => window.location.reload(), 300);
                 return;
             }
         } catch (e) { }
+
         if (attempts >= maxAttempts) {
             clearInterval(interval);
             _serverRestarting = false;
             restartBtn.disabled = false;
             restartBtn.textContent = "🔄 Restart ComfyUI";
+
+            const pbar = document.getElementById("cnm-task-progress-bar");
+            if (pbar) pbar.style.display = "none";
+
+            const progressEl = document.getElementById("cnm-task-progress");
+            if (progressEl) {
+                progressEl.textContent = "❌ " + _t("task_failed_title");
+                progressEl.classList.add("cnm-task-err");
+            }
         }
     }, 2000);
 }
@@ -3204,6 +3258,39 @@ function injectStyles() {
         .cnm-task-progress { font-size: 12px; color: var(--descrip-text); }
         .cnm-task-progress.cnm-task-ok { color: #10b981; }
         .cnm-task-progress.cnm-task-err { color: #ef4444; }
+        .cnm-task-progress-bar {
+            height: 6px;
+            background: rgba(16,185,129,0.15);
+            border-radius: 3px;
+            overflow: hidden;
+            margin-top: 4px;
+        }
+        .cnm-task-progress-fill {
+            height: 100%;
+            background: #10b981;
+            width: 0%;
+            transition: width 0.4s ease-out;
+            border-radius: 3px;
+        }
+        .cnm-restart-progress-bar {
+            height: 4px;
+            background: rgba(16,185,129,0.15);
+            border-radius: 2px;
+            overflow: hidden;
+            margin: 12px auto 0;
+            max-width: 260px;
+        }
+        .cnm-restart-progress-fill {
+            height: 100%;
+            width: 35%;
+            background: #10b981;
+            border-radius: 2px;
+            animation: cnmRestartSlide 1.4s ease-in-out infinite;
+        }
+        @keyframes cnmRestartSlide {
+            0%   { transform: translateX(-100%); }
+            100% { transform: translateX(385%); }
+        }
         .cnm-task-log {
             font-family: monospace; font-size: 11px;
             color: var(--descrip-text);
