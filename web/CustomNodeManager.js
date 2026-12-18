@@ -1,6 +1,6 @@
 import { app } from "../../../scripts/app.js";
 
-console.log("🦊 CNM JS v37 (security) loaded at", new Date().toLocaleTimeString());
+console.log("🦊 CNM JS v38 (settings-fix) loaded at", new Date().toLocaleTimeString());
 
 const STORAGE_KEY = "CustomNodeManager.ShowTopbarIcon";
 
@@ -570,10 +570,7 @@ function buildSettingsEntry() {
     openBtn.className = "cnm-btn cnm-btn-primary";
     openBtn.textContent = "Open Custom Node Manager";
     openBtn.style.alignSelf = "flex-start";
-    openBtn.onclick = () => {
-        closeComfySettingsDialog();
-        setTimeout(openManagerModal, 80);
-    };
+    openBtn.onclick = () => { _closeSettingsAndOpenManager(); };
 
     container.appendChild(toggleRow);
     container.appendChild(openBtn);
@@ -581,40 +578,88 @@ function buildSettingsEntry() {
 }
 
 function closeComfySettingsDialog() {
+    // 1. Command API (не выходим после — на 0.49 команда может быть no-op)
     try {
         const cmd = app?.extensionManager?.command;
         if (cmd?.executeCommand) {
-            try {
-                cmd.executeCommand("Comfy.CloseSettingsDialog");
-                return;
-            } catch (e) { }
+            try { cmd.executeCommand("Comfy.CloseSettingsDialog"); } catch (e) { }
         }
     } catch (e) { }
 
-    try {
-        const dlg = app?.ui?.settings?.dialog;
-        if (dlg && typeof dlg.close === "function") {
-            dlg.close();
-            return;
-        }
-    } catch (e) { }
+    // 2. Объекты диалогов по разным путям API
+    for (const path of [
+        "ui.settings.dialog",
+        "extensionManager.dialog",
+        "extensionManager.setting",
+    ]) {
+        try {
+            const parts = path.split(".");
+            let obj = app;
+            for (const p of parts) obj = obj?.[p];
+            if (obj && typeof obj.close === "function") {
+                try { obj.close(); } catch (e) { }
+            }
+        } catch (e) { }
+    }
 
+    // 3. Видимые кнопки закрытия
     const selectors = [
         ".p-dialog.p-component .p-dialog-header-close",
         ".p-dialog .p-dialog-header-close",
+        ".p-dialog-header .p-dialog-header-close",
         "[role='dialog'] .p-dialog-header-close",
         "[role='dialog'] [aria-label='Close']",
         "[role='dialog'] [aria-label='close']",
+        "[role='dialog'] button[aria-label*='lose']",
+        ".settings-dialog [aria-label='Close']",
+        ".settings-dialog .close",
+        "[data-testid='settings-close']",
+        ".p-dialog-close-button",
+        ".p-dialog-header-icons button",
     ];
+    let closedByButton = false;
     for (const sel of selectors) {
         const buttons = document.querySelectorAll(sel);
         for (const btn of buttons) {
-            if (btn.offsetParent !== null) {
-                btn.click();
-                return;
+            if (btn.offsetParent !== null || btn.getClientRects().length > 0) {
+                try { btn.click(); closedByButton = true; } catch (e) { }
+                break;
             }
         }
+        if (closedByButton) break;
     }
+
+    // 4. Escape — если кнопка не нашлась
+    if (!closedByButton) {
+        try {
+            document.dispatchEvent(new KeyboardEvent("keydown", {
+                key: "Escape", code: "Escape",
+                keyCode: 27, which: 27,
+                bubbles: true, cancelable: true,
+            }));
+        } catch (e) { }
+    }
+}
+
+function _clearInertAttributes() {
+    try {
+        document.querySelectorAll("[inert]").forEach((el) => {
+            el.removeAttribute("inert");
+        });
+    } catch (e) { }
+}
+
+async function _closeSettingsAndOpenManager() {
+    closeComfySettingsDialog();
+
+    // Даём диалогу время закрыться (PrimeVue анимация ~150-300мс)
+    await new Promise((r) => setTimeout(r, 250));
+
+    // Страховка: если ComfyUI поставил inert на #app/body и не снял — снимаем
+    _clearInertAttributes();
+
+    await new Promise((r) => setTimeout(r, 60));
+    openManagerModal();
 }
 
 function waitForActionBar(callback) {
@@ -769,7 +814,7 @@ function openManagerModal(opts = {}) {
 
     const header = document.createElement("div");
     header.className = "cnm-header";
-    header.innerHTML = `<div class="cnm-title">🦊 Custom Node Manager <span style="font-size:11px;color:var(--descrip-text);font-weight:400;">(js v37)</span></div>`;
+    header.innerHTML = `<div class="cnm-title">🦊 Custom Node Manager <span style="font-size:11px;color:var(--descrip-text);font-weight:400;">(js v38)</span></div>`;
 
     const closeBtn = document.createElement("button");
     closeBtn.className = "cnm-btn cnm-btn-small";
@@ -3059,7 +3104,7 @@ function injectStyles() {
         .cnm-overlay {
             position: fixed; inset: 0; background: rgba(0,0,0,0.65);
             display: flex; align-items: center; justify-content: center;
-            z-index: 12000;
+            z-index: 2147483647;
         }
         .cnm-modal {
             background: var(--comfy-menu-bg);
